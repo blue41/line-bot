@@ -1,0 +1,16 @@
+{
+  "name": "line-bot",
+  "version": "1.0.0",
+  "description": "A starter LINE Messaging API bot with an echo webhook handler",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "dependencies": {
+    "@line/bot-sdk": "^9.4.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2"
+  }
+}
