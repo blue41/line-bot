@@ -111,14 +111,80 @@ package.json      Dependencies (@line/bot-sdk, express, dotenv)
 ## Extending it
 
 All bot logic lives in `handleEvent()` in [index.js](index.js). To do more
-than echo:
+than echo, branch on `event.message.text` to handle commands, or see the
+[Messaging API reference](https://developers.line.biz/en/reference/messaging-api/)
+for other message types (images, buttons, flex messages, etc).
 
-- Branch on `event.message.text` to handle commands.
-- Use `client.pushMessage({ to, messages })` to send messages outside of a
-  reply (e.g. from a cron job or another trigger) — this requires the
-  recipient's `userId`, which you get from incoming event objects.
-- See the [Messaging API reference](https://developers.line.biz/en/reference/messaging-api/)
-  for other message types (images, buttons, flex messages, etc).
+## Sending a message from your own code (POST /send)
+
+`replyMessage` (what the webhook uses) only works within a short window
+after an incoming message, tied to that message's `replyToken`. To have the
+bot say something *you* trigger — from a script, a cron job, another
+service — use LINE's `pushMessage` instead, which can send to a user at any
+time. This is wired up as an HTTP endpoint:
+
+```bash
+curl -X POST http://localhost:3000/send \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: $API_SECRET" \
+  -d '{"message": "Hello from an API call"}'
+```
+
+Set `API_SECRET` in `.env` (generate one with `openssl rand -hex 32`) — the
+endpoint rejects any request without a matching `x-api-key` header.
+
+**`pushMessage` needs a destination id, and there's no way to look one up** —
+it only appears as `event.source` on an incoming webhook event (`userId` for
+a 1:1 chat, `groupId` for a group chat, `roomId` for a multi-person chat).
+So the server remembers every conversation the bot has seen a message from,
+in `data/conversations.json` (gitignored — it's user data), and `/send`
+defaults to whichever one was active most recently. Practically: **message
+the bot at least once from wherever you want it to reply** — a DM, or the
+group chat you've added it to — before calling `/send`.
+
+To target something other than "whatever was most recent", pass either:
+- `"to": "<id>"` — an exact userId/groupId/roomId, or
+- `"target": "group"` (or `"user"` / `"room"`) — the most recently active
+  conversation of that kind specifically. Useful once the bot is in both a
+  group and DMs with you, so a background job reliably hits the group.
+
+### Using it in a group chat
+
+By default, an Official Account can't be added to group chats at all. Turn
+this on first:
+
+1. [Developers Console](https://developers.line.biz/console/) → your
+   channel → **Messaging API** tab → **LINE Official Account features** →
+   **Allow bot to join group chats** → Edit → enable it (in the Official
+   Account Manager page it links to).
+2. Add the bot to the group chat as a member, the normal LINE way. LINE
+   sends a `join` webhook event the instant this happens — before anyone
+   sends a message — and that's enough for the server to learn the group's
+   id (there's no need to also send a message, though a message registers
+   it too if you missed the join event, e.g. the server was down).
+3. Webhook replies (the echo) work in groups the same as 1:1 automatically
+   — no extra code needed for that direction.
+4. Now `POST /send` (with no `to`/`target`, or `"target": "group"`) posts
+   into the group.
+
+### Seeing what channels it knows about (GET /channels)
+
+There's no LINE API to list every group/chat a bot has ever been added
+to — the server only knows about ones it's actually seen an event from
+(recorded in `data/conversations.json`). To inspect that list:
+
+```bash
+curl http://localhost:3000/channels -H "x-api-key: $API_SECRET"
+```
+
+Returns each known conversation's id, type (`user`/`group`/`room`), when
+first/last seen, and — for users and groups — its display name, fetched
+live from LINE (`getProfile` / `getGroupSummary`). Rooms have no name in
+LINE's API. A name can come back missing if the bot has since been removed
+from that group.
+
+Note the free tier's 200 messages/month cap applies to *pushed* messages
+(replies to incoming messages don't count the same way) — see Costs below.
 
 ## Costs
 
