@@ -195,6 +195,7 @@ configured when mentioned in a group.
 | `MENTION_KEYWORDS` | `@stock-agent, stock-agent` | Plain-text mention fallbacks |
 | `STOCK_AGENT_URL` | `http://localhost:8642` | Where the dashboard is |
 | `STOCK_AGENT_TOKEN` | — | Only needed to read a token-protected account's journal |
+| `ANNOUNCE_THINKING` | `1` | Push a "🤔 Thinking…" message in a group/room while working; `0` disables it |
 
 Chat memory is in-process only — it is deliberately never written to disk. A
 growing on-disk transcript of everything said in a group chat is a liability
@@ -208,6 +209,17 @@ marks the delivery failed and retries it. The reply is sent with
 `replyMessage` when the reply token is still valid and falls back to
 `pushMessage` when it isn't — worth knowing, because pushed messages count
 against the free tier's 200/month and replies don't.
+
+While that work is happening, something tells the user the bot hasn't gone
+quiet:
+
+- **1:1 chat** — LINE's native typing/loading animation (`showLoadingAnimation`).
+- **Group or room** — LINE has no equivalent there; requesting the animation
+  for a group id is a hard error, not a no-op. The fallback is a pushed
+  "🤔 Thinking…" message, sent while the reply token is held in reserve for
+  the real answer — so the interim message is the only extra push cost per
+  question, not two. Turn it off with `ANNOUNCE_THINKING=0` if the quota
+  matters more than the UX.
 
 ## Project structure
 
