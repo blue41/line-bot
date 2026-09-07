@@ -7,8 +7,6 @@ const { isAllowed } = require('../lib/stockAgent');
 
 test('read-only dashboard paths are allowed', () => {
   for (const path of [
-    '/api/context',
-    '/api/context?trades=25',
     '/api/market',
     '/api/accounts',
     '/api/portfolios',
@@ -37,6 +35,14 @@ test('anything that could change state is refused', () => {
   ]) {
     assert.equal(isAllowed(path), false, `expected ${path} to be refused`);
   }
+});
+
+test('/api/context is refused — it does not exist on the stock-agent server', () => {
+  // Was in the allowlist once, back when the code (wrongly) assumed the
+  // server had an aggregate endpoint. snapshot() now composes the same
+  // picture from real endpoints instead — see lib/stockAgent.js.
+  assert.equal(isAllowed('/api/context'), false);
+  assert.equal(isAllowed('/api/context?trades=25'), false);
 });
 
 test('traversal and absolute URLs cannot escape the allowlist', () => {
