@@ -167,6 +167,13 @@ async function handleEvent(event) {
     return;
   }
 
+  // Only echo in a 1:1 chat. In a group/room, replying to every message
+  // someone else sends is noise for the other members — the bot should
+  // stay silent there until POST /send deliberately pushes something.
+  if (!event.source || event.source.type !== 'user') {
+    return;
+  }
+
   return client.replyMessage({
     replyToken: event.replyToken,
     messages: [{ type: 'text', text: event.message.text }],
