@@ -7,6 +7,8 @@ const agent = require('./lib/agent');
 const attachments = require('./lib/attachments');
 const claude = require('./lib/claudeClient');
 const conversations = require('./lib/conversations');
+const recentMessages = require('./lib/recentMessages');
+const senderNames = require('./lib/senderNames');
 const stockAgent = require('./lib/stockAgent');
 const { readPrompt, parseKeywords } = require('./lib/mention');
 
@@ -154,7 +156,26 @@ async function handleEvent(event) {
   if (ATTACHMENT_TYPES.has(event.message.type)) return handleAttachment(event);
 }
 
+// Recent-messages line for the agent prompt — empty string if there's
+// nothing to show.
+function formatRecentContext(recent) {
+  if (!recent.length) return '';
+  const lines = recent.map((m) => `${m.sender}: ${m.text}`).join('\n');
+  return `Recent messages in this chat, for context only — not directed at you:\n${lines}`;
+}
+
 async function handleTextMessage(event) {
+  const conversationId = conversations.idOf(event.source);
+
+  // Keep a short rolling log of what's said in a group or room, addressed or
+  // not, so answering an @-mention can refer back to it ("what do you all
+  // think?"). Skipped for 1:1 chats — every message there is already
+  // addressed, so there's nothing ambient worth remembering separately.
+  if (event.source.type !== 'user') {
+    const sender = await senderNames.of(client, event.source);
+    recentMessages.record(conversationId, sender, event.message.text);
+  }
+
   // In a 1:1 chat every message is for the bot; in a group or room it has to
   // be an explicit @-mention, or the bot would answer other people's
   // conversations.
@@ -186,23 +207,35 @@ async function handleTextMessage(event) {
 
   showTyping(event);
 
-  let input = prompt;
+  let text = prompt;
+  const media = [];
   if (quotedId) {
     const quoted = await attachments.describeQuoted(blobClient, quotedId);
     if (quoted.available) {
-      input = {
-        text:
-          prompt ||
-          'The user quoted this and mentioned you with no other question — describe or analyze it helpfully.',
-        media: [quoted.media],
-      };
+      media.push(quoted.media);
+      text =
+        prompt ||
+        'The user quoted this and mentioned you with no other question — describe or analyze it helpfully.';
     } else if (quoted.note) {
-      input = prompt ? `${prompt}\n\n(${quoted.note})` : quoted.note;
+      text = prompt ? `${prompt}\n\n(${quoted.note})` : quoted.note;
     }
   }
 
+  // The message that just addressed the bot was itself recorded above —
+  // exclude it here since it's already the prompt, not background for it.
+  const context =
+    event.source.type !== 'user'
+      ? formatRecentContext(recentMessages.read(conversationId, { excludeLast: true }))
+      : '';
+
+  const input = {
+    text: context ? `${context}\n\n${text}` : text,
+    media,
+    historyText: prompt || text,
+  };
+
   try {
-    const answer = await agent.ask(input, conversations.idOf(event.source));
+    const answer = await agent.ask(input, conversationId);
     return respond(event, answer);
   } catch (err) {
     console.error('agent failed:', err);
