@@ -205,7 +205,7 @@ async function handleTextMessage(event) {
     ]);
   }
 
-  showTyping(event);
+  announceWorking(event);
 
   let text = prompt;
   const media = [];
@@ -259,7 +259,7 @@ async function handleAttachment(event) {
     ]);
   }
 
-  showTyping(event);
+  announceWorking(event);
 
   const described = await attachments.describe(event, blobClient);
   if (!described.ok) {
@@ -282,13 +282,32 @@ async function handleAttachment(event) {
   }
 }
 
-// A typing indicator, so a 30-second answer doesn't look like being ignored.
-// 1:1 only — LINE has no equivalent for groups.
-function showTyping(event) {
-  if (event.source.type !== 'user') return;
+// A signal that a (possibly tens-of-seconds) answer is coming, so it doesn't
+// look like the bot is ignoring the question.
+//
+// LINE's typing/loading animation is a 1:1-chat-only feature — requesting it
+// for a group or room id is a hard 400 from the API, not a silent no-op. A
+// group has no native equivalent, so the fallback there is a short pushed
+// text message instead. That costs one message against the free tier's
+// 200/month push quota per addressed group question — see the "A note on
+// timing" section in the README — so it's a knob (ANNOUNCE_THINKING),
+// default on since a low-traffic group is the expected use.
+const THINKING_TEXT = '🤔 Thinking…';
+
+function announceWorking(event) {
+  if (event.source.type === 'user') {
+    client
+      .showLoadingAnimation({ chatId: event.source.userId, loadingSeconds: 60 })
+      .catch(() => {});
+    return;
+  }
+
+  if (process.env.ANNOUNCE_THINKING === '0') return;
+  const to = conversations.idOf(event.source);
+  if (!to) return;
   client
-    .showLoadingAnimation({ chatId: event.source.userId, loadingSeconds: 60 })
-    .catch(() => {});
+    .pushMessage({ to, messages: [{ type: 'text', text: THINKING_TEXT }] })
+    .catch((err) => console.warn('could not push the thinking message:', err.message));
 }
 
 const port = process.env.PORT || 3000;
