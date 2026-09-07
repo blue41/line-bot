@@ -1,9 +1,13 @@
 # line-bot
 
-A minimal LINE Messaging API bot. It runs a webhook server that receives
-messages sent to your LINE Official Account and echoes them back. Use it as
-a starting point for a real bot, or as the backend a LINE MCP server talks
-to.
+A LINE Messaging API bot that answers questions. It runs a webhook server
+that receives messages sent to your LINE Official Account and replies with
+Claude — grounded in live web search and in the state of the
+[stock-agent](https://github.com/blue41/stock-agent) paper-trading dashboard
+running on the same machine.
+
+In a 1:1 chat it answers everything you send it. In a group chat it stays
+quiet until someone **@-mentions** it, then answers the room.
 
 ## How it works
 
@@ -98,22 +102,133 @@ URL when that happens.
 
 Scan the QR code on the channel's Messaging API tab with the LINE app (or
 search for the bot's basic ID, e.g. `@599hczyc`), add it as a friend, then
-send it a message — it will echo the text back.
+send it a message. With a Claude credential configured (see below) it
+answers; without one it falls back to echoing your text, which is still a
+useful sign that the webhook is wired up correctly.
+
+## Answering @-mentions with Claude
+
+This is the part that makes it more than an echo server. When a message is
+addressed to the bot it asks Claude for an answer, with two sources of
+grounding: **the web**, and **the stock-agent dashboard running on the same
+machine**.
+
+### What counts as being addressed
+
+- **1:1 chat** — every message. There's nobody else in the conversation.
+- **Group or room** — only an explicit `@`-mention. LINE marks a mention of
+  the bot with `isSelf: true` in the webhook payload, and the bot cuts the
+  `@name` out before reading the question, so "@Stock Agent how's AAPL?"
+  arrives as "how's AAPL?". Everything else said in the group is ignored —
+  a bot that answers every message is a bot that gets removed from the group.
+- As a fallback, a message *starting* with one of `MENTION_KEYWORDS` also
+  counts. LINE only sends mention metadata when the sender picks the bot from
+  the autocomplete; typing `@stock-agent` as plain text produces none.
+
+### What it can see
+
+**The dashboard.** Every answer starts with a snapshot of
+`GET /api/context` on the stock-agent server (`STOCK_AGENT_URL`, default
+`http://localhost:8642`): every account, its portfolios, live-valued
+positions, queued orders, recent trades with the AI trader's rationale, and
+market state. Claude can also call `stock_agent_read` for anything the
+snapshot doesn't cover — a specific quote, price history, a performance
+window, the journal.
+
+That access is **read-only, GET, and allowlisted** (see
+`READ_ONLY_PATHS` in [lib/stockAgent.js](lib/stockAgent.js)). This is
+deliberate: anyone who can post in a group the bot has joined can steer what
+it asks for, so the bot may *look at* the simulator and never change it.
+There is no path from a chat message to a trade.
+
+If the dashboard is down, the bot says so and answers what it can from the
+web rather than inventing numbers.
+
+**The web.** Claude has the hosted `web_search` tool, so it can answer about
+things that happened today. Cap it with `WEB_SEARCH_MAX_USES`, or set that to
+`0` to take the bot off the internet entirely.
+
+### Credentials
+
+One of these in `.env`:
+
+```
+ANTHROPIC_API_KEY=sk-ant-...          # a normal API key
+CLAUDE_CODE_OAUTH_TOKEN=...           # or `claude setup-token`
+```
+
+The OAuth token is a Claude Code **subscription** credential, minted with
+`claude setup-token` — the same option stock-agent offers for its analyst.
+Two things to know before using it:
+
+- The Messages API only accepts it when the *first* system block is exactly
+  `You are Claude Code, Anthropic's official CLI for Claude.`; without that
+  the request fails as a spurious `429 rate_limit_error`. The bot always
+  builds `system` through `claudeClient.systemPrompt()`, which prepends it.
+- Consider whether your subscription's terms cover this kind of programmatic
+  use before turning it on.
+
+If both are set the API key wins, unless `USE_OAUTH_TOKEN=1`. If the hosted
+web-search tool turns out not to be available on your credential, the bot
+drops it and answers from the dashboard rather than failing.
+
+With neither set, the bot degrades to echoing in 1:1 chats and says it isn't
+configured when mentioned in a group.
+
+### Other knobs
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `CLAUDE_MODEL` | `claude-opus-5` | Model used for replies |
+| `CLAUDE_REPLY_EFFORT` | `medium` | `low`…`max`. A chat reply is latency-sensitive; most questions here are lookups, not hard reasoning |
+| `WEB_SEARCH_MAX_USES` | `5` | Searches per answer; `0` disables internet access |
+| `HISTORY_TURNS` | `8` | Exchanges remembered per conversation, so "and MSFT?" works |
+| `HISTORY_TTL_MINUTES` | `60` | How long that memory lasts |
+| `MENTION_KEYWORDS` | `@stock-agent, stock-agent` | Plain-text mention fallbacks |
+| `STOCK_AGENT_URL` | `http://localhost:8642` | Where the dashboard is |
+| `STOCK_AGENT_TOKEN` | — | Only needed to read a token-protected account's journal |
+
+Chat memory is in-process only — it is deliberately never written to disk. A
+growing on-disk transcript of everything said in a group chat is a liability
+nobody asked for.
+
+### A note on timing
+
+An answer involving web search can take tens of seconds, so the webhook
+acknowledges LINE immediately and does the work afterwards; otherwise LINE
+marks the delivery failed and retries it. The reply is sent with
+`replyMessage` when the reply token is still valid and falls back to
+`pushMessage` when it isn't — worth knowing, because pushed messages count
+against the free tier's 200/month and replies don't.
 
 ## Project structure
 
 ```
-index.js         Express server + webhook handler (echo bot logic)
-.env.example      Template for required environment variables
-package.json      Dependencies (@line/bot-sdk, express, dotenv)
+index.js              Express server, webhook handler, /send and /channels
+lib/mention.js        Is this message addressed to the bot, and what was asked?
+lib/agent.js          The Claude call: web search + dashboard reads -> a reply
+lib/claudeClient.js   API key vs. Claude Code OAuth token
+lib/stockAgent.js     Read-only client for the local stock-agent dashboard
+lib/conversations.js  Remembering which chats the bot has seen (for /send)
+lib/history.js        Short-term per-conversation chat memory
+test/                 node --test unit tests (npm test)
+.env.example          Template for the environment variables
+package.json          Dependencies (@line/bot-sdk, @anthropic-ai/sdk, express, dotenv)
+```
+
+Run the tests with:
+
+```bash
+npm test
 ```
 
 ## Extending it
 
-All bot logic lives in `handleEvent()` in [index.js](index.js). To do more
-than echo, branch on `event.message.text` to handle commands, or see the
-[Messaging API reference](https://developers.line.biz/en/reference/messaging-api/)
-for other message types (images, buttons, flex messages, etc).
+Routing lives in `handleEvent()` in [index.js](index.js); what the bot
+actually *says* lives in the `SYSTEM` prompt and tool definitions in
+[lib/agent.js](lib/agent.js). To handle other message types (images, buttons,
+flex messages), see the
+[Messaging API reference](https://developers.line.biz/en/reference/messaging-api/).
 
 ## Sending a message from your own code (POST /send)
 
@@ -162,8 +277,8 @@ this on first:
    sends a message — and that's enough for the server to learn the group's
    id (there's no need to also send a message, though a message registers
    it too if you missed the join event, e.g. the server was down).
-3. Webhook replies (the echo) work in groups the same as 1:1 automatically
-   — no extra code needed for that direction.
+3. In a group the bot answers only when someone `@`-mentions it (see
+   *Answering @-mentions with Claude* above); it stays silent otherwise.
 4. Now `POST /send` (with no `to`/`target`, or `"target": "group"`) posts
    into the group.
 

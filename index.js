@@ -1,9 +1,13 @@
 require('dotenv').config();
 
-const fs = require('fs');
-const path = require('path');
 const express = require('express');
 const { middleware, messagingApi } = require('@line/bot-sdk');
+
+const agent = require('./lib/agent');
+const claude = require('./lib/claudeClient');
+const conversations = require('./lib/conversations');
+const stockAgent = require('./lib/stockAgent');
+const { readPrompt, parseKeywords } = require('./lib/mention');
 
 const config = {
   channelAccessToken: process.env.CHANNEL_ACCESS_TOKEN,
@@ -19,50 +23,10 @@ const client = new messagingApi.MessagingApiClient({
   channelAccessToken: config.channelAccessToken,
 });
 
-// --- Known conversations -----------------------------------------------
-// pushMessage() needs a destination id, and there's no lookup for one — the
-// only way to learn it is from event.source on an incoming message:
-//   type "user"  -> source.userId   (a 1:1 chat)
-//   type "group" -> source.groupId  (a group chat)
-//   type "room"  -> source.roomId   (a multi-person chat, non-group)
-// We remember every id that's messaged the bot (of any type) so /send has
-// somewhere to push to. Persisted to disk so it survives a restart.
-const STATE_FILE = path.join(__dirname, 'data', 'conversations.json');
-
-function loadConversations() {
-  try {
-    return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-  } catch {
-    return {};
-  }
-}
-
-function rememberSource(source) {
-  if (!source) return;
-  const id = source.userId || source.groupId || source.roomId;
-  if (!id) return;
-
-  const conversations = loadConversations();
-  const now = new Date().toISOString();
-  const existing = conversations[id];
-  conversations[id] = {
-    type: source.type, // "user" | "group" | "room"
-    firstSeen: existing ? existing.firstSeen : now,
-    lastSeen: now,
-  };
-  fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  fs.writeFileSync(STATE_FILE, JSON.stringify(conversations, null, 2));
-}
-
-// Most recently active conversation, optionally filtered to one type
-// ("user" | "group" | "room").
-function mostRecentTarget(type) {
-  const conversations = loadConversations();
-  const entries = Object.entries(conversations)
-    .filter(([, v]) => !type || v.type === type)
-    .sort((a, b) => new Date(b[1].lastSeen) - new Date(a[1].lastSeen));
-  return entries.length ? entries[0][0] : null;
-}
+// Plain-text names that also count as addressing the bot, for when someone
+// types "@stock-agent" instead of picking it from LINE's mention autocomplete
+// (in which case the webhook carries no mention metadata to match on).
+const mentionKeywords = parseKeywords(process.env.MENTION_KEYWORDS || '@stock-agent, stock-agent');
 
 // --- App ---------------------------------------------------------------
 const app = express();
@@ -74,13 +38,14 @@ app.get('/', (_req, res) => {
 // LINE's middleware needs the raw body to verify the signature, so it must
 // see the request before any JSON body-parser touches /webhook. Scoping
 // express.json() to /send keeps the two routes from interfering.
-app.post('/webhook', middleware(config), async (req, res) => {
-  try {
-    await Promise.all(req.body.events.map(handleEvent));
-    res.status(200).end();
-  } catch (err) {
-    console.error(err);
-    res.status(500).end();
+app.post('/webhook', middleware(config), (req, res) => {
+  // Acknowledge first, work second. Answering a question can take Claude tens
+  // of seconds (thinking, web search, dashboard reads) and LINE expects the
+  // webhook to return promptly — holding the response open just gets the
+  // delivery marked failed and retried.
+  res.status(200).end();
+  for (const event of req.body.events) {
+    handleEvent(event).catch((err) => console.error('event failed:', err));
   }
 });
 
@@ -101,7 +66,7 @@ app.post('/send', express.json(), async (req, res) => {
     return res.status(400).json({ error: '"target" must be one of "user", "group", "room" if given.' });
   }
 
-  const destination = to || mostRecentTarget(target);
+  const destination = to || conversations.mostRecentTarget(target);
   if (!destination) {
     return res.status(400).json({
       error: target
@@ -131,13 +96,8 @@ app.get('/channels', async (req, res) => {
     return res.status(401).json({ error: 'Missing or invalid x-api-key header.' });
   }
 
-  const conversations = loadConversations();
-  const entries = Object.entries(conversations).sort(
-    (a, b) => new Date(b[1].lastSeen) - new Date(a[1].lastSeen)
-  );
-
   const channels = await Promise.all(
-    entries.map(async ([id, info]) => {
+    conversations.sortedByRecency().map(async ([id, info]) => {
       const channel = { id, ...info };
       try {
         if (info.type === 'group') {
@@ -160,27 +120,81 @@ app.get('/channels', async (req, res) => {
   res.json({ channels });
 });
 
+// --- Replying ----------------------------------------------------------
+// A reply token is only good for a short window after the incoming message,
+// and an answer that involved a web search can outlive it. Try the reply
+// (free, and threads correctly in the chat), fall back to a push.
+async function respond(event, texts) {
+  const messages = texts.slice(0, 5).map((text) => ({ type: 'text', text }));
+  try {
+    await client.replyMessage({ replyToken: event.replyToken, messages });
+    return;
+  } catch (err) {
+    console.warn('reply failed, pushing instead:', err.message);
+  }
+  const to = conversations.idOf(event.source);
+  if (to) await client.pushMessage({ to, messages });
+}
+
 async function handleEvent(event) {
-  rememberSource(event.source);
+  conversations.remember(event.source);
 
   if (event.type !== 'message' || event.message.type !== 'text') {
     return;
   }
 
-  // Only echo in a 1:1 chat. In a group/room, replying to every message
-  // someone else sends is noise for the other members — the bot should
-  // stay silent there until POST /send deliberately pushes something.
-  if (!event.source || event.source.type !== 'user') {
-    return;
+  // In a 1:1 chat every message is for the bot; in a group or room it has to
+  // be an explicit @-mention, or the bot would answer other people's
+  // conversations.
+  const { addressed, prompt } = readPrompt(event, { keywords: mentionKeywords });
+  if (!addressed) return;
+
+  if (!agent.isConfigured()) {
+    // Without a Claude credential the bot can't answer anything. In a 1:1 chat
+    // the old echo behaviour is still a useful sign of life; in a group,
+    // echoing a mention is just noise, so explain instead.
+    const texts =
+      event.source.type === 'user'
+        ? [event.message.text]
+        : ['I need ANTHROPIC_API_KEY set on my server before I can answer questions.'];
+    return respond(event, texts);
   }
 
-  return client.replyMessage({
-    replyToken: event.replyToken,
-    messages: [{ type: 'text', text: event.message.text }],
-  });
+  if (!prompt) {
+    return respond(event, [
+      "You've got my attention — what would you like to know? " +
+        'I can look at the stock-agent dashboard and search the web.',
+    ]);
+  }
+
+  // A typing indicator, so a 30-second answer doesn't look like being ignored.
+  // 1:1 only — LINE has no equivalent for groups.
+  if (event.source.type === 'user') {
+    client
+      .showLoadingAnimation({ chatId: event.source.userId, loadingSeconds: 60 })
+      .catch(() => {});
+  }
+
+  try {
+    const answer = await agent.ask(prompt, conversations.idOf(event.source));
+    return respond(event, answer);
+  } catch (err) {
+    console.error('agent failed:', err);
+    return respond(event, [
+      err instanceof agent.AIUnavailableError
+        ? err.message
+        : "Something went wrong on my end answering that. Try again in a moment?",
+    ]);
+  }
 }
 
 const port = process.env.PORT || 3000;
 app.listen(port, () => {
   console.log(`LINE bot listening on port ${port}`);
+  console.log(
+    `  Claude: ${
+      agent.isConfigured() ? `${agent.MODEL} via ${claude.describe()}` : 'not configured (echo only)'
+    }`
+  );
+  console.log(`  stock-agent dashboard: ${stockAgent.baseUrl()}`);
 });
