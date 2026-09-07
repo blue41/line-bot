@@ -127,13 +127,20 @@ machine**.
 
 ### What it can see
 
-**The dashboard.** Every answer starts with a snapshot of
-`GET /api/context` on the stock-agent server (`STOCK_AGENT_URL`, default
-`http://localhost:8642`): every account, its portfolios, live-valued
-positions, queued orders, recent trades with the AI trader's rationale, and
-market state. Claude can also call `stock_agent_read` for anything the
-snapshot doesn't cover — a specific quote, price history, a performance
-window, the journal.
+**The dashboard — on demand, not automatically.** The stock-agent
+integration lives in its own module,
+[lib/tools/stockAgentTools.js](lib/tools/stockAgentTools.js), as two tools
+Claude can call:
+
+- `stock_agent_overview` — every account, its portfolios, live-valued
+  positions, queued orders, and market state, composed from several calls
+  to the stock-agent server (`STOCK_AGENT_URL`, default
+  `http://localhost:8642`). Nothing about the dashboard is pre-loaded into
+  the prompt — a question with nothing to do with the portfolios costs zero
+  round-trips to stock-agent.
+- `stock_agent_read` — a specific allowlisted path, for anything the
+  overview doesn't cover: a quote, price history, a performance window, the
+  journal, a fund's trade rationale.
 
 That access is **read-only, GET, and allowlisted** (see
 `READ_ONLY_PATHS` in [lib/stockAgent.js](lib/stockAgent.js)). This is
@@ -141,8 +148,9 @@ deliberate: anyone who can post in a group the bot has joined can steer what
 it asks for, so the bot may *look at* the simulator and never change it.
 There is no path from a chat message to a trade.
 
-If the dashboard is down, the bot says so and answers what it can from the
-web rather than inventing numbers.
+If the dashboard is down, the tool call comes back as an error the model
+can act on — it says so and answers what it can from the web, rather than
+inventing numbers.
 
 **The web.** Claude has the hosted `web_search` tool, so it can answer about
 things that happened today. Cap it with `WEB_SEARCH_MAX_USES`, or set that to
