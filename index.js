@@ -4,6 +4,7 @@ const express = require('express');
 const { middleware, messagingApi } = require('@line/bot-sdk');
 
 const agent = require('./lib/agent');
+const attachments = require('./lib/attachments');
 const claude = require('./lib/claudeClient');
 const conversations = require('./lib/conversations');
 const stockAgent = require('./lib/stockAgent');
@@ -20,6 +21,11 @@ if (!config.channelAccessToken || !config.channelSecret) {
 }
 
 const client = new messagingApi.MessagingApiClient({
+  channelAccessToken: config.channelAccessToken,
+});
+// Separate client for fetching binary content (images, files, ...) — LINE
+// splits that onto its own "blob" API from the regular messaging one.
+const blobClient = new messagingApi.MessagingApiBlobClient({
   channelAccessToken: config.channelAccessToken,
 });
 
@@ -136,13 +142,19 @@ async function respond(event, texts) {
   if (to) await client.pushMessage({ to, messages });
 }
 
+// Message types beyond plain text that we can turn into something the agent
+// can look at — see lib/attachments.js for what happens to each.
+const ATTACHMENT_TYPES = new Set(['image', 'file', 'video', 'audio', 'location', 'sticker']);
+
 async function handleEvent(event) {
   conversations.remember(event.source);
 
-  if (event.type !== 'message' || event.message.type !== 'text') {
-    return;
-  }
+  if (event.type !== 'message') return;
+  if (event.message.type === 'text') return handleTextMessage(event);
+  if (ATTACHMENT_TYPES.has(event.message.type)) return handleAttachment(event);
+}
 
+async function handleTextMessage(event) {
   // In a 1:1 chat every message is for the bot; in a group or room it has to
   // be an explicit @-mention, or the bot would answer other people's
   // conversations.
@@ -160,23 +172,37 @@ async function handleEvent(event) {
     return respond(event, texts);
   }
 
-  if (!prompt) {
+  // Replying (quoting) a past message and @-mentioning the bot is how a
+  // group attaches an image/PDF to a question — mentions only exist on text,
+  // so this is the only way to combine the two there. Works in a 1:1 too.
+  const quotedId = event.message.quotedMessageId;
+
+  if (!prompt && !quotedId) {
     return respond(event, [
       "You've got my attention — what would you like to know? " +
         'I can look at the stock-agent dashboard and search the web.',
     ]);
   }
 
-  // A typing indicator, so a 30-second answer doesn't look like being ignored.
-  // 1:1 only — LINE has no equivalent for groups.
-  if (event.source.type === 'user') {
-    client
-      .showLoadingAnimation({ chatId: event.source.userId, loadingSeconds: 60 })
-      .catch(() => {});
+  showTyping(event);
+
+  let input = prompt;
+  if (quotedId) {
+    const quoted = await attachments.describeQuoted(blobClient, quotedId);
+    if (quoted.available) {
+      input = {
+        text:
+          prompt ||
+          'The user quoted this and mentioned you with no other question — describe or analyze it helpfully.',
+        media: [quoted.media],
+      };
+    } else if (quoted.note) {
+      input = prompt ? `${prompt}\n\n(${quoted.note})` : quoted.note;
+    }
   }
 
   try {
-    const answer = await agent.ask(prompt, conversations.idOf(event.source));
+    const answer = await agent.ask(input, conversations.idOf(event.source));
     return respond(event, answer);
   } catch (err) {
     console.error('agent failed:', err);
@@ -186,6 +212,50 @@ async function handleEvent(event) {
         : "Something went wrong on my end answering that. Try again in a moment?",
     ]);
   }
+}
+
+async function handleAttachment(event) {
+  // An attachment (image, file, location, sticker, ...) carries no text and
+  // LINE gives it no mention metadata, so there's no way to tell it's meant
+  // for the bot in a group or room — only answer these in a 1:1 chat.
+  if (event.source.type !== 'user') return;
+
+  if (!agent.isConfigured()) {
+    return respond(event, [
+      'I need ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN set on my server before I can look at attachments.',
+    ]);
+  }
+
+  showTyping(event);
+
+  const described = await attachments.describe(event, blobClient);
+  if (!described.ok) {
+    return respond(event, [described.message]);
+  }
+
+  try {
+    const answer = await agent.ask(
+      { text: described.text, media: described.media },
+      conversations.idOf(event.source)
+    );
+    return respond(event, answer);
+  } catch (err) {
+    console.error('agent failed on attachment:', err);
+    return respond(event, [
+      err instanceof agent.AIUnavailableError
+        ? err.message
+        : 'Something went wrong on my end looking at that. Try again in a moment?',
+    ]);
+  }
+}
+
+// A typing indicator, so a 30-second answer doesn't look like being ignored.
+// 1:1 only — LINE has no equivalent for groups.
+function showTyping(event) {
+  if (event.source.type !== 'user') return;
+  client
+    .showLoadingAnimation({ chatId: event.source.userId, loadingSeconds: 60 })
+    .catch(() => {});
 }
 
 const port = process.env.PORT || 3000;
