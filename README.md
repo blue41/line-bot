@@ -196,6 +196,7 @@ configured when mentioned in a group.
 | `STOCK_AGENT_URL` | `http://localhost:8642` | Where the dashboard is |
 | `STOCK_AGENT_TOKEN` | — | Only needed to read a token-protected account's journal |
 | `ANNOUNCE_THINKING` | `1` | Push a "🤔 Thinking…" message in a group/room while working; `0` disables it |
+| `SEND_DEDUPE_MINUTES` | `10` | How long `/send` treats an identical push as a retry rather than a new message; `0` disables the guard |
 
 Chat memory is in-process only — it is deliberately never written to disk. A
 growing on-disk transcript of everything said in a group chat is a liability
@@ -230,6 +231,7 @@ lib/agent.js          The Claude call: web search + dashboard reads -> a reply
 lib/claudeClient.js   API key vs. Claude Code OAuth token
 lib/stockAgent.js     Read-only client for the local stock-agent dashboard
 lib/conversations.js  Remembering which chats the bot has seen (for /send)
+lib/dedupe.js         Duplicate suppression for /send retries and redelivered events
 lib/history.js        Short-term per-conversation chat memory
 test/                 node --test unit tests (npm test)
 .env.example          Template for the environment variables
@@ -282,6 +284,41 @@ To target something other than "whatever was most recent", pass either:
 - `"target": "group"` (or `"user"` / `"room"`) — the most recently active
   conversation of that kind specifically. Useful once the bot is in both a
   group and DMs with you, so a background job reliably hits the group.
+
+### Duplicate pushes
+
+LINE's `pushMessage` is not idempotent, and neither are the things that call
+`/send`: a scheduler whose HTTP request times out *after* LINE accepted the
+push retries it, an overlapping cron fires the same job twice, an agent
+re-runs a step. Every one of those posts the same text into the chat again —
+which is what a long report (a daily briefing, say) appearing two or three
+times in a row actually is.
+
+So `/send` deduplicates. A message identical to one pushed to the same
+destination within the last `SEND_DEDUPE_MINUTES` (default 10) is not sent
+again; the endpoint answers `200` with `duplicate: true` so a retrying caller
+stops retrying instead of escalating:
+
+```json
+{ "ok": true, "to": "C1234…", "duplicate": true }
+```
+
+A push LINE *rejects* is not remembered — nothing reached the chat, so
+retrying it is a real send, not a duplicate.
+
+Two ways to steer it, when matching on the message text isn't what you want:
+
+- `"key": "brief-2026-09-08"` in the body (or an `x-idempotency-key` header)
+  names the logical message. Retries then collapse even if the wording
+  differs between attempts — the right thing for a report regenerated on each
+  try.
+- `"force": true` sends unconditionally, for when repeating yourself is the
+  point.
+
+Redelivered webhook events are covered too: LINE guarantees at-least-once
+delivery, so an event whose ack it didn't receive comes back with the same
+`webhookEventId`, and answering it twice would post the same reply twice.
+Those ids are remembered for 10 minutes and repeats are dropped.
 
 ### Using it in a group chat
 

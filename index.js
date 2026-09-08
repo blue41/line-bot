@@ -1,5 +1,7 @@
 require('dotenv').config();
 
+const crypto = require('node:crypto');
+
 const express = require('express');
 const { middleware, messagingApi } = require('@line/bot-sdk');
 
@@ -7,6 +9,7 @@ const agent = require('./lib/agent');
 const attachments = require('./lib/attachments');
 const claude = require('./lib/claudeClient');
 const conversations = require('./lib/conversations');
+const dedupe = require('./lib/dedupe');
 const recentMessages = require('./lib/recentMessages');
 const senderNames = require('./lib/senderNames');
 const stockAgent = require('./lib/stockAgent');
@@ -36,6 +39,21 @@ const blobClient = new messagingApi.MessagingApiBlobClient({
 // (in which case the webhook carries no mention metadata to match on).
 const mentionKeywords = parseKeywords(process.env.MENTION_KEYWORDS || '@stock-agent, stock-agent');
 
+// How long /send treats an identical push as a retry of the one before it
+// rather than a new message to deliver. Set to 0 to turn the guard off.
+const SEND_DEDUPE_MS = minutesFromEnv('SEND_DEDUPE_MINUTES', 10);
+
+// LINE redelivers a webhook event when it doesn't get our ack, with the same
+// webhookEventId — long enough to cover its retry schedule, and not tunable
+// because it's a property of LINE's delivery, not a preference.
+const WEBHOOK_DEDUPE_MS = 10 * 60 * 1000;
+
+function minutesFromEnv(name, fallback) {
+  const raw = process.env[name];
+  const minutes = raw === undefined || raw === '' ? fallback : Number(raw);
+  return (Number.isFinite(minutes) ? Math.max(minutes, 0) : fallback) * 60 * 1000;
+}
+
 // --- App ---------------------------------------------------------------
 const app = express();
 
@@ -53,6 +71,15 @@ app.post('/webhook', middleware(config), (req, res) => {
   // delivery marked failed and retried.
   res.status(200).end();
   for (const event of req.body.events) {
+    // LINE guarantees at-least-once delivery: if our ack goes missing it
+    // resends the same event, same webhookEventId. Answering it again posts
+    // the same reply to the chat a second time, so claim the id first.
+    // (An event without an id can't be recognised on redelivery — let it
+    // through rather than lumping every such event under one key.)
+    if (event.webhookEventId && !dedupe.claim(`event:${event.webhookEventId}`, WEBHOOK_DEDUPE_MS)) {
+      console.warn('ignoring redelivered event', event.webhookEventId);
+      continue;
+    }
     handleEvent(event).catch((err) => console.error('event failed:', err));
   }
 });
@@ -66,7 +93,7 @@ app.post('/send', express.json(), async (req, res) => {
     return res.status(401).json({ error: 'Missing or invalid x-api-key header.' });
   }
 
-  const { message, to, target } = req.body || {};
+  const { message, to, target, force } = req.body || {};
   if (!message || typeof message !== 'string') {
     return res.status(400).json({ error: '"message" (string) is required in the JSON body.' });
   }
@@ -83,6 +110,17 @@ app.post('/send', express.json(), async (req, res) => {
     });
   }
 
+  // Nothing about pushMessage is idempotent: a caller that times out and
+  // retries, or a schedule that overlaps itself, posts the same text into the
+  // chat again. Claim the message before sending and the retry is absorbed
+  // here instead — answered 200 (so a retrying caller stops retrying) with
+  // duplicate: true so it can tell nothing new was delivered.
+  const key = idempotencyKey(req, destination, message);
+  if (!force && !dedupe.claim(key, SEND_DEDUPE_MS)) {
+    console.warn(`suppressed a duplicate push to ${destination}`);
+    return res.json({ ok: true, to: destination, duplicate: true });
+  }
+
   try {
     await client.pushMessage({
       to: destination,
@@ -90,10 +128,24 @@ app.post('/send', express.json(), async (req, res) => {
     });
     res.json({ ok: true, to: destination });
   } catch (err) {
+    // Nothing reached the chat, so a retry of this exact message is a genuine
+    // send rather than a duplicate — give the claim back.
+    dedupe.release(key);
     console.error(err);
     res.status(502).json({ error: 'Failed to push message via LINE API.' });
   }
 });
+
+// What counts as "the same push". An explicit key (header or body) lets a
+// caller mark retries of one logical message — a daily briefing keyed by its
+// date, say — even if the wording changes between attempts. Without one, the
+// message text itself is the identity, which is what catches a plain retry.
+function idempotencyKey(req, destination, message) {
+  const explicit = req.get('x-idempotency-key') || (req.body && req.body.key);
+  if (explicit) return `send:${destination}:key:${explicit}`;
+  const digest = crypto.createHash('sha256').update(message).digest('hex');
+  return `send:${destination}:msg:${digest}`;
+}
 
 app.get('/channels', async (req, res) => {
   const expected = process.env.API_SECRET;
