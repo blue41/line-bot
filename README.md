@@ -96,7 +96,12 @@ server. A successful verify shows up in the ngrok inspector
 `LineBotWebhook/2.0`. A `401` means the `CHANNEL_SECRET` is wrong.
 
 Note: free ngrok URLs change every time ngrok restarts — update the webhook
-URL when that happens.
+URL when that happens. That is the *inbound* direction (LINE reaching the
+bot) and it is a manual step in the LINE console. The *outbound* direction —
+something calling `POST /send` through the tunnel — re-points itself: see
+`ops/RUNBOOK.md` in the companion stock-agent repo, which also supervises
+this server with launchd (`ai.aifund.line-bot`) so a crash doesn't take the
+notifications down silently.
 
 ## 4. Try it
 
