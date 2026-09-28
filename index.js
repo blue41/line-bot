@@ -91,7 +91,17 @@ app.post('/send', express.json(), async (req, res) => {
     res.json({ ok: true, to: destination });
   } catch (err) {
     console.error(err);
-    res.status(502).json({ error: 'Failed to push message via LINE API.' });
+    // Surface LINE's own status/message (e.g. 429 "You have reached your monthly
+    // limit.") instead of a bare 502 - callers (notify.py) tell apart faults by
+    // the code in the response BODY, and a generic 502 is indistinguishable from
+    // every other push failure otherwise.
+    const lineBody = err && err.body;
+    const lineMessage = typeof lineBody === 'string' ? lineBody : lineBody && lineBody.message;
+    res.status(502).json({
+      error: 'Failed to push message via LINE API.',
+      lineStatus: (err && err.status) || null,
+      lineMessage: lineMessage || null,
+    });
   }
 });
 
