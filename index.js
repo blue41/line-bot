@@ -11,6 +11,8 @@ const recentMessages = require('./lib/recentMessages');
 const senderNames = require('./lib/senderNames');
 const stockAgent = require('./lib/stockAgent');
 const { readPrompt, parseKeywords } = require('./lib/mention');
+const { splitIntoBubbles, messagesError, MAX_BUBBLES } = require('./lib/bubbles');
+const { pushErrorResponse } = require('./lib/pushError');
 
 const config = {
   channelAccessToken: process.env.CHANNEL_ACCESS_TOKEN,
@@ -66,9 +68,24 @@ app.post('/send', express.json(), async (req, res) => {
     return res.status(401).json({ error: 'Missing or invalid x-api-key header.' });
   }
 
-  const { message, to, target } = req.body || {};
-  if (!message || typeof message !== 'string') {
-    return res.status(400).json({ error: '"message" (string) is required in the JSON body.' });
+  // Two shapes, same push: "message" (one string, as before) or "messages"
+  // (up to 5 strings, one bubble each). Either way the text is split on line
+  // boundaries into 5000-char bubbles and delivered in ONE pushMessage call —
+  // see lib/bubbles.js for the limits and the truncation rule.
+  const { message, messages, to, target } = req.body || {};
+  const badMessages = messagesError(messages);
+  if (badMessages) {
+    return res.status(400).json({ error: badMessages });
+  }
+  const required = `"message" (string) or "messages" (array of up to ${MAX_BUBBLES} strings) is required in the JSON body.`;
+  if (messages === undefined || messages === null) {
+    if (!message || typeof message !== 'string') {
+      return res.status(400).json({ error: required });
+    }
+  }
+  const bubbles = splitIntoBubbles(messages || [message]);
+  if (!bubbles.length) {
+    return res.status(400).json({ error: required });
   }
   if (target && !['user', 'group', 'room'].includes(target)) {
     return res.status(400).json({ error: '"target" must be one of "user", "group", "room" if given.' });
@@ -86,22 +103,17 @@ app.post('/send', express.json(), async (req, res) => {
   try {
     await client.pushMessage({
       to: destination,
-      messages: [{ type: 'text', text: message }],
+      messages: bubbles.map((text) => ({ type: 'text', text })),
     });
-    res.json({ ok: true, to: destination });
+    res.json({ ok: true, to: destination, bubbles: bubbles.length });
   } catch (err) {
     console.error(err);
-    // Surface LINE's own status/message (e.g. 429 "You have reached your monthly
-    // limit.") instead of a bare 502 - callers (notify.py) tell apart faults by
-    // the code in the response BODY, and a generic 502 is indistinguishable from
-    // every other push failure otherwise.
-    const lineBody = err && err.body;
-    const lineMessage = typeof lineBody === 'string' ? lineBody : lineBody && lineBody.message;
-    res.status(502).json({
-      error: 'Failed to push message via LINE API.',
-      lineStatus: (err && err.status) || null,
-      lineMessage: lineMessage || null,
-    });
+    // Answer with LINE's own status (429 for the monthly quota, 400 for a
+    // rejected payload, ...) and keep its status/message in the body — callers
+    // (notify.py) tell faults apart by both, and the old blanket 502 made a
+    // permanent quota failure look like a retryable tunnel hiccup.
+    const { status, body } = pushErrorResponse(err);
+    res.status(status).json(body);
   }
 });
 
